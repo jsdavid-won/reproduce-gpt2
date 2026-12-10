@@ -36,6 +36,27 @@ class GPT(nn.Module):
 
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
 
+    def forward(self, idxs):
+        B, T = idxs.size()  # noqa: RUF059
+        assert T <= self.config.context_length, (
+            f"Sequence length ({T}) exceeds max context length ({self.config.context_length})"
+        )
+
+        # Token embeddings
+        tok_embds = self.transformer.wte(idxs)  # (B, T, d_model)
+        # Position embeddings
+        positions = torch.arange(0, T, dtype=torch.long, device=idxs.device)  # (T,)
+        pos_embds = self.transformer.wpe(positions)  # (T, d_model)
+        # Input to transformer blocks
+        x = tok_embds + pos_embds  # (B, T, d_model)
+        # Forward pass through transformer blocks
+        for block in self.transformer.h:
+            x = block(x)  # (B, T, d_model)
+        # Final layer norm
+        x = self.transformer.ln_f(x)  # (B, T, d_model)
+        # Return logits
+        return self.lm_head(x)  # (B, T, vocab_size)
+
     @classmethod
     def from_pretrained(cls, model_type):
         """
