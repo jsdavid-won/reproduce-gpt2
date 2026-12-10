@@ -6,13 +6,18 @@ import torch.nn.functional as F
 from torch import nn
 
 
+def main():
+    model = GPT.from_pretrained("gpt2")
+    print("Nice. Didn't crash.")
+
+
 @dataclass
 class GPTConfig:
-    context_length: int = 256
-    vocab_size: int = 65
-    n_layers: int = 6
-    n_heads: int = 6
-    d_model: int = 384
+    context_length: int = 1024
+    vocab_size: int = 50257
+    n_layers: int = 12
+    n_heads: int = 12
+    d_model: int = 768
 
 
 class GPT(nn.Module):
@@ -30,6 +35,76 @@ class GPT(nn.Module):
         )
 
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
+
+    @classmethod
+    def from_pretrained(cls, model_type):
+        """
+        Load pretrained GPT-2 model weights from Hugging Face.
+
+        Pretty much copy-pasted directly from the build-nanogpt repo since this part
+        wasn't worth implementing from scratch based on understanding imo.
+        """
+        assert model_type in {"gpt2", "gpt2-medium", "gpt2-large", "gpt2-xl"}
+        from transformers import GPT2LMHeadModel
+
+        print(f"loading weights from pretrained gpt: {model_type}")
+
+        config_args = {
+            "gpt2": {"n_layers": 12, "n_heads": 12, "d_model": 768},  # 124M params
+            "gpt2-medium": {
+                "n_layers": 24,
+                "n_heads": 16,
+                "d_model": 1024,
+            },  # 350M params
+            "gpt2-large": {
+                "n_layers": 36,
+                "n_heads": 20,
+                "d_model": 1280,
+            },  # 774M params
+            "gpt2-xl": {"n_layers": 48, "n_heads": 25, "d_model": 1600},  # 1558M params
+        }[model_type]
+        config_args["vocab_size"] = 50257  # always 50257 for GPT model checkpoints
+        config_args["context_length"] = 1024  # always 1024 for GPT model checkpoints
+
+        config = GPTConfig(**config_args)
+        model = GPT(config)
+
+        sd = model.state_dict()
+        sd_keys = sd.keys()
+        sd_keys = [k for k in sd_keys if not k.endswith(".attn.bias")]
+
+        model_hf = GPT2LMHeadModel.from_pretrained(model_type)
+        sd_hf = model_hf.state_dict()
+
+        sd_keys_hf = sd_hf.keys()
+        sd_keys_hf = [k for k in sd_keys_hf if not k.endswith(".attn.masked_bias")]
+        sd_keys_hf = [k for k in sd_keys_hf if not k.endswith(".attn.bias")]
+        # The OpenAI checkpoints use a Conv1d module, but we use vanilla linear layers.
+        # This means that we have to transpose some weights when we import them.
+        transposed = [
+            "attn.c_attn.weight",
+            "attn.c_proj.weight",
+            "mlp.c_fc.weight",
+            "mlp.c_proj.weight",
+        ]
+
+        assert len(sd_keys_hf) == len(sd_keys), (
+            f"Mismatched keys: {len(sd_keys_hf)} != {len(sd_keys)}"
+        )
+
+        for k in sd_keys_hf:
+            if any(k.endswith(w) for w in transposed):
+                # special treatment for the Conv1D weights we need to transpose
+                assert sd_hf[k].shape[::-1] == sd[k].shape
+                with torch.no_grad():
+                    sd[k].copy_(sd_hf[k].t())
+            else:
+                # vanilla copy over the other parameters
+                assert sd_hf[k].shape == sd[k].shape
+                with torch.no_grad():
+                    sd[k].copy_(sd_hf[k])
+
+        return model
 
 
 # I personally don't like how some of the attributes are named, but still followed them
@@ -100,3 +175,7 @@ class MLP(nn.Module):
 
     def forward(self, x):
         return self.c_proj(self.gelu(self.c_fc(x)))
+
+
+if __name__ == "__main__":
+    main()
