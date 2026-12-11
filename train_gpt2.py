@@ -8,10 +8,6 @@ from torch import nn
 
 
 def main():
-    NUM_RETURN_SEQUENCES = 5
-    MAX_LENGTH = 30
-    B, T = 4, 32
-
     if torch.cuda.is_available():
         device = "cuda"
     elif torch.backends.mps.is_available():
@@ -20,6 +16,13 @@ def main():
         device = "cpu"
     print(f"Device: {device}")
 
+    torch.manual_seed(1337)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(1337)
+    elif torch.backends.mps.is_available():
+        torch.mps.manual_seed(1337)
+
+    B, T = 4, 32
     train_loader = DataLoaderLite(B, T)
 
     # model = GPT.from_pretrained("gpt2")
@@ -36,6 +39,8 @@ def main():
         optimizer.step()
         print(f"Step: {i}, loss: {loss}")
 
+    # NUM_RETURN_SEQUENCES = 5
+    # MAX_LENGTH = 30
     # torch.manual_seed(42)
     # # torch.cuda.manual_seed(42)
     # torch.mps.manual_seed(42)
@@ -85,6 +90,27 @@ class GPT(nn.Module):
         )
 
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
+        # Note that without custom initialization, assigning the other way around is
+        # better, even though the version below makes more sense conceptually (we're
+        # reusing the token embeddings weights for the final linear layer, not the other
+        # way around). The reason for this is that by default, N(0, 1) is used to
+        # initialize the embedding matrix, which leads to a sharper output distribution
+        # (variance increases at the output layer) and thus more overconfidently wrong
+        # predictions upon initialization.
+        self.lm_head.weight = self.transformer.wte.weight
+
+        self.apply(self._init_weights)
+
+    def _init_weights(self, module):
+        if isinstance(module, nn.Linear):
+            std = 0.02
+            if hasattr(module, "NANOGPT_SCALE_INIT"):
+                std *= (2 * self.config.n_layers) ** -0.5
+            torch.nn.init.normal_(module.weight, mean=0.0, std=std)
+            if module.bias is not None:
+                torch.nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.Embedding):
+            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
     def forward(self, idxs, targets=None):
         B, T = idxs.size()  # noqa: RUF059
@@ -215,6 +241,7 @@ class CausalSelfAttention(nn.Module):
         self.c_attn = nn.Linear(config.d_model, 3 * config.d_model)
         # Output matrix
         self.c_proj = nn.Linear(config.d_model, config.d_model)
+        self.c_proj.NANOGPT_SCALE_INIT = 1
 
         self.n_heads = config.n_heads
 
@@ -254,6 +281,7 @@ class MLP(nn.Module):
         self.c_fc = nn.Linear(config.d_model, 4 * config.d_model)
         self.gelu = nn.GELU(approximate="tanh")  # tanh approximation to match GPT-2
         self.c_proj = nn.Linear(4 * config.d_model, config.d_model)
+        self.c_proj.NANOGPT_SCALE_INIT = 1
 
     def forward(self, x):
         return self.c_proj(self.gelu(self.c_fc(x)))
