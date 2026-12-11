@@ -30,7 +30,7 @@ def main():
     torch.set_float32_matmul_precision("high")
 
     # model = GPT.from_pretrained("gpt2")
-    model = GPT(GPTConfig())
+    model = GPT(GPTConfig(vocab_size=50304))
     model.to(device)
     # Also basically doesn't do anything on MPS
     model = torch.compile(model)
