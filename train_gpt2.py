@@ -1,14 +1,57 @@
 import math
 from dataclasses import dataclass
 
+import tiktoken
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 
 def main():
+    NUM_RETURN_SEQUENCES = 5
+    MAX_LENGTH = 30
+
+    if torch.cuda.is_available():
+        device = "cuda"
+    elif torch.backends.mps.is_available():
+        device = "mps"
+    else:
+        device = "cpu"
+    print(f"Device: {device}")
+
     model = GPT.from_pretrained("gpt2")
-    print("Nice. Didn't crash.")
+    model.eval()
+    model.to(device)
+
+    enc = tiktoken.get_encoding("gpt2")
+    tokens = enc.encode("Hello, I'm a language model,")
+    tokens = torch.tensor(tokens, dtype=torch.long)  # (8,)
+    tokens = tokens.unsqueeze(dim=0).repeat(NUM_RETURN_SEQUENCES, 1)  # (N, 8)
+    x = tokens.to(device)
+
+    torch.manual_seed(42)
+    # torch.cuda.manual_seed(42)
+    torch.mps.manual_seed(42)
+    print("Generating responses")
+    while x.size(1) < MAX_LENGTH:
+        with torch.no_grad():
+            # Get logits for next token
+            logits = model(x)  # (B, T, vocab_size)
+            logits = logits[:, -1, :]  # (B, vocab_size)
+            # Top-k sampling
+            topk_logits, topk_indices = torch.topk(logits, 50)  # (B, 50)
+            probs = F.softmax(topk_logits, dim=-1)  # (B, 50)
+            # idxs contains the indices sampled from probs
+            idxs = torch.multinomial(probs, 1)  # (B, 1)
+            # Use idxs to index into the actual token indices
+            preds = torch.gather(topk_indices, -1, idxs)  # (B, 1)
+            # Add the predicted tokens to the input
+            x = torch.cat((x, preds), dim=1)
+
+    for i in range(NUM_RETURN_SEQUENCES):
+        tokens = x[i, :MAX_LENGTH].tolist()
+        txt = enc.decode(tokens)
+        print(f"> {txt}")
 
 
 @dataclass
