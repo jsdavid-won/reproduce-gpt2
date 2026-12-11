@@ -23,7 +23,8 @@ def main():
     elif torch.backends.mps.is_available():
         torch.mps.manual_seed(1337)
 
-    train_loader = DataLoaderLite(B=4, T=32)  # change to B=16, T=1024 when renting GPU
+    # Best config with flash attention and compile on a single RTX 5070
+    train_loader = DataLoaderLite(B=12, T=1024)
 
     # Basically doesn't do anything on MPS
     torch.set_float32_matmul_precision("high")
@@ -286,11 +287,15 @@ class CausalSelfAttention(nn.Module):
         k = k.reshape(B, T, self.n_heads, C // self.n_heads).transpose(1, 2)
         v = v.reshape(B, T, self.n_heads, C // self.n_heads).transpose(1, 2)
 
-        # Scaled dot product attention
-        attn = (q @ k.transpose(-1, -2)) / math.sqrt(k.size(-1))  # (B, n_heads, T, T)
-        attn = attn.masked_fill(self.bias[:T, :T] == 0, -float("inf"))
-        attn = F.softmax(attn, dim=-1)
-        y = attn @ v  # (B, n_heads, T, hs)
+        # Vanilla scaled dot product attention
+        # attn = (q @ k.transpose(-1, -2)) / math.sqrt(k.size(-1))  # (B, n_heads, T, T)
+        # attn = attn.masked_fill(self.bias[:T, :T] == 0, -float("inf"))
+        # attn = F.softmax(attn, dim=-1)
+        # y = attn @ v  # (B, n_heads, T, hs)
+
+        # Flash attention
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+
         # Concatenate outputs of all self-attention heads
         y = y.transpose(1, 2).reshape(B, T, C)  # (B, T, C)
 
