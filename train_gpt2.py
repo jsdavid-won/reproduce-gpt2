@@ -25,11 +25,14 @@ def main():
 
     train_loader = DataLoaderLite(B=4, T=32)  # change to B=16, T=1024 when renting GPU
 
+    # Basically doesn't do anything on MPS
     torch.set_float32_matmul_precision("high")
 
     # model = GPT.from_pretrained("gpt2")
     model = GPT(GPTConfig())
     model.to(device)
+    # Also basically doesn't do anything on MPS
+    model = torch.compile(model)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
     for i in range(50):
@@ -39,6 +42,7 @@ def main():
         x, y = train_loader.next_batch()
         x, y = x.to(device), y.to(device)
         optimizer.zero_grad()
+        # Note that no autocast is faster for MPS
         with torch.autocast(device_type=device, dtype=torch.bfloat16):
             _, loss = model(x, y)
         loss.backward()
