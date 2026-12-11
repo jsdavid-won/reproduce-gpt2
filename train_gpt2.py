@@ -10,6 +10,7 @@ from torch import nn
 def main():
     NUM_RETURN_SEQUENCES = 5
     MAX_LENGTH = 30
+    B, T = 4, 32
 
     if torch.cuda.is_available():
         device = "cuda"
@@ -19,39 +20,49 @@ def main():
         device = "cpu"
     print(f"Device: {device}")
 
-    model = GPT.from_pretrained("gpt2")
-    model.eval()
+    enc = tiktoken.get_encoding("gpt2")
+    with open("input.txt", "r") as f:
+        text = f.read()[:1000]
+    tokens = enc.encode(text)
+    buf = torch.tensor(tokens[: B * T + 1], dtype=torch.long)
+    x = buf[:-1].reshape(B, T)
+    y = buf[1:].reshape(B, T)
+
+    # model = GPT.from_pretrained("gpt2")
+    model = GPT(GPTConfig())
     model.to(device)
 
-    enc = tiktoken.get_encoding("gpt2")
-    tokens = enc.encode("Hello, I'm a language model,")
-    tokens = torch.tensor(tokens, dtype=torch.long)  # (8,)
-    tokens = tokens.unsqueeze(dim=0).repeat(NUM_RETURN_SEQUENCES, 1)  # (N, 8)
-    x = tokens.to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
+    for i in range(50):
+        optimizer.zero_grad()
+        _, loss = model(x.to(device), y.to(device))
+        loss.backward()
+        optimizer.step()
+        print(f"Step: {i}, loss: {loss}")
 
-    torch.manual_seed(42)
-    # torch.cuda.manual_seed(42)
-    torch.mps.manual_seed(42)
-    print("Generating responses")
-    while x.size(1) < MAX_LENGTH:
-        with torch.no_grad():
-            # Get logits for next token
-            logits = model(x)  # (B, T, vocab_size)
-            logits = logits[:, -1, :]  # (B, vocab_size)
-            # Top-k sampling
-            topk_logits, topk_indices = torch.topk(logits, 50)  # (B, 50)
-            probs = F.softmax(topk_logits, dim=-1)  # (B, 50)
-            # idxs contains the indices sampled from probs
-            idxs = torch.multinomial(probs, 1)  # (B, 1)
-            # Use idxs to index into the actual token indices
-            preds = torch.gather(topk_indices, -1, idxs)  # (B, 1)
-            # Add the predicted tokens to the input
-            x = torch.cat((x, preds), dim=1)
+    # torch.manual_seed(42)
+    # # torch.cuda.manual_seed(42)
+    # torch.mps.manual_seed(42)
+    # print("Generating responses")
+    # while x.size(1) < MAX_LENGTH:
+    #     with torch.no_grad():
+    #         # Get logits for next token
+    #         logits = model(x)  # (B, T, vocab_size)
+    #         logits = logits[:, -1, :]  # (B, vocab_size)
+    #         # Top-k sampling
+    #         topk_logits, topk_indices = torch.topk(logits, 50)  # (B, 50)
+    #         probs = F.softmax(topk_logits, dim=-1)  # (B, 50)
+    #         # idxs contains the indices sampled from probs
+    #         idxs = torch.multinomial(probs, 1)  # (B, 1)
+    #         # Use idxs to index into the actual token indices
+    #         preds = torch.gather(topk_indices, -1, idxs)  # (B, 1)
+    #         # Add the predicted tokens to the input
+    #         x = torch.cat((x, preds), dim=1)
 
-    for i in range(NUM_RETURN_SEQUENCES):
-        tokens = x[i, :MAX_LENGTH].tolist()
-        txt = enc.decode(tokens)
-        print(f"> {txt}")
+    # for i in range(NUM_RETURN_SEQUENCES):
+    #     tokens = x[i, :MAX_LENGTH].tolist()
+    #     txt = enc.decode(tokens)
+    #     print(f"> {txt}")
 
 
 @dataclass
@@ -79,7 +90,7 @@ class GPT(nn.Module):
 
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
 
-    def forward(self, idxs):
+    def forward(self, idxs, targets=None):
         B, T = idxs.size()  # noqa: RUF059
         assert T <= self.config.context_length, (
             f"Sequence length ({T}) exceeds max context length ({self.config.context_length})"
@@ -98,7 +109,18 @@ class GPT(nn.Module):
         # Final layer norm
         x = self.transformer.ln_f(x)  # (B, T, d_model)
         # Return logits
-        return self.lm_head(x)  # (B, T, vocab_size)
+        logits = self.lm_head(x)  # (B, T, vocab_size)
+
+        # Compute loss
+        loss = None
+        if targets is not None:
+            loss = F.cross_entropy(
+                # Reshape to (B * T, vocab_size) and (B * T,), respectively
+                logits.reshape(-1, self.config.vocab_size),
+                targets.reshape(-1),
+            )
+
+        return logits, loss
 
     @classmethod
     def from_pretrained(cls, model_type):
