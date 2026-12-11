@@ -1,4 +1,5 @@
 import math
+import time
 from dataclasses import dataclass
 
 import tiktoken
@@ -22,8 +23,9 @@ def main():
     elif torch.backends.mps.is_available():
         torch.mps.manual_seed(1337)
 
-    B, T = 4, 32
-    train_loader = DataLoaderLite(B, T)
+    train_loader = DataLoaderLite(B=4, T=32)  # change to B=16, T=1024 when renting GPU
+
+    torch.set_float32_matmul_precision("high")
 
     # model = GPT.from_pretrained("gpt2")
     model = GPT(GPTConfig())
@@ -31,13 +33,29 @@ def main():
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
     for i in range(50):
+        # Start timer
+        t0 = time.perf_counter()
+        # GD step
         x, y = train_loader.next_batch()
-        x.to(device), y.to(device)
+        x, y = x.to(device), y.to(device)
         optimizer.zero_grad()
-        _, loss = model(x.to(device), y.to(device))
+        with torch.autocast(device_type=device, dtype=torch.bfloat16):
+            _, loss = model(x, y)
         loss.backward()
         optimizer.step()
-        print(f"Step: {i}, loss: {loss}")
+        # Wait for kernels to complete so we're actually timing training steps rather
+        # than how long it takes to queue the kernels
+        if device == "cuda":
+            torch.cuda.synchronize()
+        elif device == "mps":
+            torch.mps.synchronize()
+        # Get elapsed time
+        dt_s = time.perf_counter() - t0
+        dt_ms = dt_s * 1000
+        tok_per_sec = (train_loader.B * train_loader.T) / dt_s
+        print(
+            f"Step: {i}, loss: {loss.item()}, dt: {dt_ms:.2f} ms, token throughput: {tok_per_sec:.2f} tok/sec"
+        )
 
     # NUM_RETURN_SEQUENCES = 5
     # MAX_LENGTH = 30
