@@ -1,3 +1,4 @@
+import inspect
 import math
 import time
 from dataclasses import dataclass
@@ -23,8 +24,19 @@ def main():
     elif torch.backends.mps.is_available():
         torch.mps.manual_seed(1337)
 
-    # Best config with flash attention and compile on a single RTX 5070
-    train_loader = DataLoaderLite(B=12, T=1024)
+    total_batch_size = 524288  # Closest "nice number" to 0.5 M
+    # Best config on a single RTX 5070
+    # (flash attention, compile, vocab size 50304, fused AdamW)
+    # B, T = 8, 1024
+    # Random config that MPS can handle
+    B, T = 4, 32
+    assert total_batch_size % (B * T) == 0, (
+        "total_batch_size must be divisible by B * T"
+    )
+    grad_accum_steps = total_batch_size // (B * T)
+    print(f"Desired batch size: {total_batch_size}")
+    print(f"Number of gradient accumulation steps: {grad_accum_steps}")
+    train_loader = DataLoaderLite(B=B, T=T)
 
     # Basically doesn't do anything on MPS
     torch.set_float32_matmul_precision("high")
@@ -35,21 +47,53 @@ def main():
     # Also basically doesn't do anything on MPS
     model = torch.compile(model)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
-    for i in range(50):
-        # Start timer
+    max_lr = 6e-4
+    min_factor = 0.1  # min_lr = max_lr * 0.1
+    warmup_steps = 10
+    max_steps = 100
+
+    optimizer = model.configure_optimizer(lr=max_lr, weight_decay=0.01, device=device)
+
+    def get_lr_factor(step):
+        # Linear LR warmup
+        if step < warmup_steps:
+            return (step + 1) / warmup_steps
+        # Cosine decay
+        elif step < max_steps:
+            decay_ratio = (step - warmup_steps) / (max_steps - warmup_steps)
+            coeff = 0.5 * (1 + math.cos(decay_ratio * math.pi))
+            return min_factor + coeff * (1 - min_factor)
+        else:
+            return min_factor
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, get_lr_factor)
+
+    # Training loop
+    for step in range(max_steps):
         t0 = time.perf_counter()
-        # GD step
-        x, y = train_loader.next_batch()
-        x, y = x.to(device), y.to(device)
+
         optimizer.zero_grad()
-        # Note that no autocast is faster for MPS
-        with torch.autocast(device_type=device, dtype=torch.bfloat16):
-            _, loss = model(x, y)
-        loss.backward()
+        loss_accum = 0.0
+        for _ in range(grad_accum_steps):
+            x, y = train_loader.next_batch()
+            x, y = x.to(device), y.to(device)
+            # Autocast leads to slow-down on MPS
+            with torch.autocast(
+                device_type=device, dtype=torch.bfloat16, enabled=(device != "mps")
+            ):
+                _, loss = model(x, y)
+            loss /= grad_accum_steps
+            loss_accum += loss.detach()
+            loss.backward()
+
+        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+
+        # For logging
+        lr = scheduler.get_last_lr()[0]
+
         optimizer.step()
-        # Wait for kernels to complete so we're actually timing training steps rather
-        # than how long it takes to queue the kernels
+        scheduler.step()
+
         if device == "cuda":
             torch.cuda.synchronize()
         elif device == "mps":
@@ -57,9 +101,9 @@ def main():
         # Get elapsed time
         dt_s = time.perf_counter() - t0
         dt_ms = dt_s * 1000
-        tok_per_sec = (train_loader.B * train_loader.T) / dt_s
+        tok_per_sec = (train_loader.B * train_loader.T * grad_accum_steps) / dt_s
         print(
-            f"Step: {i}, loss: {loss.item()}, dt: {dt_ms:.2f} ms, token throughput: {tok_per_sec:.2f} tok/sec"
+            f"Step: {step} | loss: {loss_accum.item():.6f} | lr: {lr:.4e} | norm: {norm:.4f} | dt: {dt_ms:.2f} ms | token throughput: {tok_per_sec:.2f} tok/sec"
         )
 
     # NUM_RETURN_SEQUENCES = 5
@@ -237,6 +281,35 @@ class GPT(nn.Module):
 
         return model
 
+    def configure_optimizer(self, lr, weight_decay, device):
+        trainable_params = [p for p in self.parameters() if p.requires_grad]
+        decay_params, nodecay_params = [], []
+        for p in trainable_params:
+            if p.ndim >= 2:
+                decay_params.append(p)
+            else:
+                nodecay_params.append(p)
+        optim_groups = [
+            {"params": decay_params, "weight_decay": weight_decay},
+            {"params": nodecay_params, "weight_decay": 0.0},
+        ]
+        num_decay_params = sum(p.numel() for p in decay_params)
+        num_nodecay_params = sum(p.numel() for p in nodecay_params)
+        print(
+            f"Number of decayed parameter tensors: {len(decay_params)}, with {num_decay_params:,} parameters"
+        )
+        print(
+            f"Number of non-decayed parameter tensors: {len(nodecay_params)}, with {num_nodecay_params:,} parameters"
+        )
+
+        fused_available = "fused" in inspect.signature(torch.optim.AdamW).parameters
+        use_fused = fused_available and "cuda" in device
+        print(f"Using fused AdamW: {use_fused}")
+
+        return torch.optim.AdamW(
+            optim_groups, lr=lr, betas=(0.9, 0.95), eps=1e-8, fused=use_fused
+        )
+
 
 # I personally don't like how some of the attributes are named, but still followed them
 # for ease when comparing against Karpathy's implementation and loading weights from HF
@@ -268,11 +341,11 @@ class CausalSelfAttention(nn.Module):
 
         self.n_heads = config.n_heads
 
-        # For masking
-        self.register_buffer(
-            "bias",
-            torch.tril(torch.ones(config.context_length, config.context_length)),
-        )
+        # For masking;; not needed with flash attention
+        # self.register_buffer(
+        #     "bias",
+        #     torch.tril(torch.ones(config.context_length, config.context_length)),
+        # )
 
     def forward(self, x):
         B, T, C = x.size()  # batch size, seq length, number of channels / emb dim
