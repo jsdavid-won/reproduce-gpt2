@@ -8,6 +8,14 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+total_batch_size = 524288  # Closest "nice" number to 0.5 M
+B, T = 4, 32
+
+max_lr = 6e-4
+min_factor = 0.1  # min_lr = max_lr * min_factor
+warmup_steps = 10
+max_steps = 100
+
 
 def main():
     if torch.cuda.is_available():
@@ -24,18 +32,13 @@ def main():
     elif torch.backends.mps.is_available():
         torch.mps.manual_seed(1337)
 
-    total_batch_size = 524288  # Closest "nice number" to 0.5 M
-    # Best config on a single RTX 5070
-    # (flash attention, compile, vocab size 50304, fused AdamW)
-    # B, T = 8, 1024
-    # Random config that MPS can handle
-    B, T = 4, 32
     assert total_batch_size % (B * T) == 0, (
         "total_batch_size must be divisible by B * T"
     )
     grad_accum_steps = total_batch_size // (B * T)
     print(f"Desired batch size: {total_batch_size}")
     print(f"Number of gradient accumulation steps: {grad_accum_steps}")
+
     train_loader = DataLoaderLite(B=B, T=T)
 
     # Basically doesn't do anything on MPS
@@ -47,24 +50,7 @@ def main():
     # Also basically doesn't do anything on MPS
     model = torch.compile(model)
 
-    max_lr = 6e-4
-    min_factor = 0.1  # min_lr = max_lr * 0.1
-    warmup_steps = 10
-    max_steps = 100
-
     optimizer = model.configure_optimizer(lr=max_lr, weight_decay=0.01, device=device)
-
-    def get_lr_factor(step):
-        # Linear LR warmup
-        if step < warmup_steps:
-            return (step + 1) / warmup_steps
-        # Cosine decay
-        elif step < max_steps:
-            decay_ratio = (step - warmup_steps) / (max_steps - warmup_steps)
-            coeff = 0.5 * (1 + math.cos(decay_ratio * math.pi))
-            return min_factor + coeff * (1 - min_factor)
-        else:
-            return min_factor
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, get_lr_factor)
 
@@ -131,6 +117,19 @@ def main():
     #     tokens = x[i, :MAX_LENGTH].tolist()
     #     txt = enc.decode(tokens)
     #     print(f"> {txt}")
+
+
+def get_lr_factor(step):
+    # Linear LR warmup
+    if step < warmup_steps:
+        return (step + 1) / warmup_steps
+    # Cosine decay
+    elif step < max_steps:
+        decay_ratio = (step - warmup_steps) / (max_steps - warmup_steps)
+        coeff = 0.5 * (1 + math.cos(decay_ratio * math.pi))
+        return min_factor + coeff * (1 - min_factor)
+    else:
+        return min_factor
 
 
 @dataclass
