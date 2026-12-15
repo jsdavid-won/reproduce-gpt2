@@ -1,15 +1,20 @@
 import inspect
 import math
+import os
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import tiktoken
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
+from torch.distributed import destroy_process_group, init_process_group
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 total_batch_size = 524288  # Closest "nice" number to 0.5 M
-B, T = 4, 32
+B, T = 16, 1024
 
 max_lr = 6e-4
 min_factor = 0.1  # min_lr = max_lr * min_factor
@@ -18,13 +23,34 @@ max_steps = 100
 
 
 def main():
-    if torch.cuda.is_available():
-        device = "cuda"
-    elif torch.backends.mps.is_available():
-        device = "mps"
+    # --- Setup ------------------------------------------------------------------------
+
+    ddp = "RANK" in os.environ
+    if ddp:
+        assert torch.cuda.is_available()
+        ddp_rank = int(os.environ["RANK"])
+        ddp_local_rank = int(os.environ["LOCAL_RANK"])
+        ddp_world_size = int(os.environ["WORLD_SIZE"])
+        device = f"cuda:{ddp_local_rank}"
+        torch.cuda.set_device(device)
+        init_process_group(backend="nccl")
+        master_process = ddp_rank == 0
     else:
-        device = "cpu"
-    print(f"Device: {device}")
+        ddp_rank = 0
+        ddp_local_rank = 0
+        ddp_world_size = 1
+        master_process = True
+
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif torch.backends.mps.is_available():
+            device = "mps"
+        else:
+            device = "cpu"
+
+    device_type = "cuda" if device.startswith("cuda") else device
+    if master_process:
+        print(f"Device (type): {device_type}")
 
     torch.manual_seed(1337)
     if torch.cuda.is_available():
@@ -32,65 +58,95 @@ def main():
     elif torch.backends.mps.is_available():
         torch.mps.manual_seed(1337)
 
-    assert total_batch_size % (B * T) == 0, (
-        "total_batch_size must be divisible by B * T"
+    torch.set_float32_matmul_precision("high")  # Basically doesn't do anything on MPS
+
+    assert total_batch_size % (B * T * ddp_world_size) == 0, (
+        "total_batch_size must be divisible by B * T * ddp_world_size"
     )
-    grad_accum_steps = total_batch_size // (B * T)
-    print(f"Desired batch size: {total_batch_size}")
-    print(f"Number of gradient accumulation steps: {grad_accum_steps}")
+    grad_accum_steps = total_batch_size // (B * T * ddp_world_size)
+    if master_process:
+        print(f"Desired batch size: {total_batch_size}")
+        print(f"Number of gradient accumulation steps: {grad_accum_steps}")
 
-    train_loader = DataLoaderLite(B=B, T=T)
+    # --- Initialization ---------------------------------------------------------------
 
-    # Basically doesn't do anything on MPS
-    torch.set_float32_matmul_precision("high")
+    train_loader = DataLoaderLite(
+        B=B,
+        T=T,
+        process_rank=ddp_rank,
+        num_processes=ddp_world_size,
+        verbose=master_process,
+    )
 
-    # model = GPT.from_pretrained("gpt2")
     model = GPT(GPTConfig(vocab_size=50304))
     model.to(device)
-    # Also basically doesn't do anything on MPS
-    model = torch.compile(model)
+    raw_model = model
+    model = torch.compile(model)  # Also basically doesn't do anything on MPS
+    if ddp:
+        model = DDP(model, device_ids=[ddp_local_rank])
 
-    optimizer = model.configure_optimizer(lr=max_lr, weight_decay=0.01, device=device)
+    optimizer = raw_model.configure_optimizer(
+        lr=max_lr, weight_decay=0.01, device=device, verbose=master_process
+    )
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, get_lr_factor)
 
-    # Training loop
+    # --- Training ---------------------------------------------------------------------
+
+    def micro_step(sync_grads: bool):
+        x, y = train_loader.next_batch()
+        x, y = x.to(device), y.to(device)
+        sync_ctx = model.no_sync() if (ddp and not sync_grads) else nullcontext()
+        with sync_ctx:
+            with torch.autocast(
+                device_type=device_type, dtype=torch.bfloat16, enabled=(device != "mps")
+            ):
+                _, loss = model(x, y)
+            loss = loss / grad_accum_steps
+            loss.backward()
+        return loss.detach()
+
     for step in range(max_steps):
         t0 = time.perf_counter()
 
+        # Forward/backward passes with gradient accumulation
         optimizer.zero_grad()
         loss_accum = 0.0
-        for _ in range(grad_accum_steps):
-            x, y = train_loader.next_batch()
-            x, y = x.to(device), y.to(device)
-            # Autocast leads to slow-down on MPS
-            with torch.autocast(
-                device_type=device, dtype=torch.bfloat16, enabled=(device != "mps")
-            ):
-                _, loss = model(x, y)
-            loss /= grad_accum_steps
-            loss_accum += loss.detach()
-            loss.backward()
+        for i in range(grad_accum_steps):
+            loss_accum += micro_step(sync_grads=(i == grad_accum_steps - 1))
+        if ddp:
+            dist.all_reduce(loss_accum, op=dist.ReduceOp.AVG)
 
+        # Gradient clipping and optimizer and scheduler steps
         norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-
-        # For logging
         lr = scheduler.get_last_lr()[0]
-
         optimizer.step()
         scheduler.step()
 
-        if device == "cuda":
+        # Timing
+        if device_type == "cuda":
             torch.cuda.synchronize()
-        elif device == "mps":
+        elif device_type == "mps":
             torch.mps.synchronize()
-        # Get elapsed time
         dt_s = time.perf_counter() - t0
         dt_ms = dt_s * 1000
-        tok_per_sec = (train_loader.B * train_loader.T * grad_accum_steps) / dt_s
-        print(
-            f"Step: {step} | loss: {loss_accum.item():.6f} | lr: {lr:.4e} | norm: {norm:.4f} | dt: {dt_ms:.2f} ms | token throughput: {tok_per_sec:.2f} tok/sec"
-        )
+        tok_per_sec = (B * T * grad_accum_steps * ddp_world_size) / dt_s
+
+        # Logs
+        if master_process:
+            print(
+                f"step: {step} | "
+                f"loss: {loss_accum.item():.6f} | "
+                f"lr: {lr:.4e} | "
+                f"norm: {norm:.4f} | "
+                f"dt: {dt_ms:.2f} ms | "
+                f"token throughput: {tok_per_sec:.2f} tok/sec"
+            )
+
+    # --- Cleanup ----------------------------------------------------------------------
+
+    if ddp:
+        destroy_process_group()
 
     # NUM_RETURN_SEQUENCES = 5
     # MAX_LENGTH = 30
@@ -280,7 +336,7 @@ class GPT(nn.Module):
 
         return model
 
-    def configure_optimizer(self, lr, weight_decay, device):
+    def configure_optimizer(self, lr, weight_decay, device, verbose):
         trainable_params = [p for p in self.parameters() if p.requires_grad]
         decay_params, nodecay_params = [], []
         for p in trainable_params:
@@ -294,16 +350,20 @@ class GPT(nn.Module):
         ]
         num_decay_params = sum(p.numel() for p in decay_params)
         num_nodecay_params = sum(p.numel() for p in nodecay_params)
-        print(
-            f"Number of decayed parameter tensors: {len(decay_params)}, with {num_decay_params:,} parameters"
-        )
-        print(
-            f"Number of non-decayed parameter tensors: {len(nodecay_params)}, with {num_nodecay_params:,} parameters"
-        )
 
         fused_available = "fused" in inspect.signature(torch.optim.AdamW).parameters
         use_fused = fused_available and "cuda" in device
-        print(f"Using fused AdamW: {use_fused}")
+
+        if verbose:
+            print(
+                f"Number of decayed parameter tensors: {len(decay_params)}, "
+                f"with {num_decay_params:,} parameters"
+            )
+            print(
+                f"Number of non-decayed parameter tensors: {len(nodecay_params)}, "
+                f"with {num_nodecay_params:,} parameters"
+            )
+            print(f"Using fused AdamW: {use_fused}")
 
         return torch.optim.AdamW(
             optim_groups, lr=lr, betas=(0.9, 0.95), eps=1e-8, fused=use_fused
@@ -387,9 +447,11 @@ class MLP(nn.Module):
 
 
 class DataLoaderLite:
-    def __init__(self, B, T):
+    def __init__(self, B, T, process_rank, num_processes, verbose):
         self.B = B
         self.T = T
+        self.process_rank = process_rank
+        self.num_processes = num_processes
 
         with open("input.txt", "r") as f:
             text = f.read()
@@ -397,19 +459,23 @@ class DataLoaderLite:
         tokens = enc.encode(text)
         self.tokens = torch.tensor(tokens)
 
-        print(f"Loaded {len(self.tokens)} tokens")
-        print(f"1 epoch = {len(self.tokens) // (B * T)} batches")
+        if verbose:
+            print(f"Loaded {len(self.tokens)} tokens")
+            print(
+                f"1 epoch = {len(self.tokens) // (B * T * self.num_processes)} "
+                "batches per rank"
+            )
 
-        self.current_position = 0
+        self.current_position = B * T * process_rank
 
     def next_batch(self):
         B, T = self.B, self.T
         buf = self.tokens[self.current_position : self.current_position + B * T + 1]
         x = buf[:-1].reshape(B, T)
         y = buf[1:].reshape(B, T)
-        self.current_position += B * T
-        if self.current_position + (B * T + 1) > len(self.tokens):
-            self.current_position = 0
+        self.current_position += B * T * self.num_processes
+        if self.current_position + (B * T * self.num_processes + 1) > len(self.tokens):
+            self.current_position = B * T * self.process_rank
         return x, y
 
 
