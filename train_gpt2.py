@@ -72,11 +72,11 @@ def main():
         format="%(message)s",
     )
 
-    log_dir = "metrics_log"
+    log_dir = "logs"
     os.makedirs(log_dir, exist_ok=True)
     metrics.propagate = False
     if master_process:
-        fh = logging.FileHandler(os.path.join(log_dir, "log.txt"), mode="w")
+        fh = logging.FileHandler(os.path.join(log_dir, "metrics_log.txt"), mode="w")
         fh.setFormatter(logging.Formatter("%(message)s"))
         metrics.addHandler(fh)
     metrics.setLevel(logging.INFO)
@@ -148,7 +148,7 @@ def main():
     for step in range(max_steps):
         last_step = step == max_steps - 1
 
-        # Validation set eval
+        # Validation set eval + checkpointing
         if step % 250 == 0 or last_step:
             model.eval()
             val_loader.reset()
@@ -170,6 +170,25 @@ def main():
             val_loss = val_loss_accum.item()
             logger.info(f"val loss: {val_loss:.4f}")
             metrics.info(f"{step} val {val_loss:.4f}")
+
+            if master_process and ((step > 0 and step % 5000 == 0) or last_step):
+                checkpoint_path = os.path.join(log_dir, f"model_{step:05d}.pt")
+                checkpoint = {
+                    "model_state": raw_model.state_dict(),
+                    "model_config": raw_model.config,
+                    "optimizer_state": optimizer.state_dict(),
+                    "step": step,
+                    "val_loss": val_loss,
+                    "train_loader_state": {
+                        "current_shard": train_loader.current_shard,
+                        "current_position": train_loader.current_position,  # rank 0's position
+                    },
+                    "rng_state": torch.get_rng_state(),
+                    "cuda_rng_state": torch.cuda.get_rng_state()
+                    if torch.cuda.is_available()
+                    else None,
+                }
+                torch.save(checkpoint, checkpoint_path)
 
         # Generating responses
         if master_process and ((step > 0 and step % 250 == 0) or last_step):
@@ -321,6 +340,11 @@ class DataLoaderLite:
             self.tokens = load_tokens(self.shards[self.current_shard])
             self.current_position = B * T * self.process_rank
         return x, y
+
+    def set_state(self, current_shard, rank0_position):
+        self.current_shard = current_shard
+        self.tokens = load_tokens(self.shards[current_shard])
+        self.current_position = rank0_position + self.B * self.T * self.process_rank
 
 
 if __name__ == "__main__":
