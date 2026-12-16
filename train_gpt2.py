@@ -18,6 +18,7 @@ max_lr = 6e-4
 min_factor = 0.1  # min_lr = max_lr * min_factor
 warmup_steps = 715  # 375e6 // 2 ** 19 = 715; 375e6 is number of warmup tokens in GPT-3
 max_steps = 19073  # 10e9 // 2 ** 19 = 19073; 10e9 is number of tokens we train on
+val_loss_steps = 20  # Number of steps to take when computing val loss while training
 
 
 def main():
@@ -71,6 +72,9 @@ def main():
     train_loader = DataLoaderLite(
         B=B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size, split="train"
     )
+    val_loader = DataLoaderLite(
+        B=B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size, split="val"
+    )
 
     model = GPT(GPTConfig(vocab_size=50304))
     model.to(device)
@@ -93,7 +97,9 @@ def main():
         sync_ctx = model.no_sync() if (ddp and not sync_grads) else nullcontext()
         with sync_ctx:
             with torch.autocast(
-                device_type=device_type, dtype=torch.bfloat16, enabled=(device != "mps")
+                device_type=device_type,
+                dtype=torch.bfloat16,
+                enabled=(device_type == "cuda"),
             ):
                 _, loss = model(x, y)
             loss = loss / grad_accum_steps
@@ -101,6 +107,33 @@ def main():
         return loss.detach()
 
     for step in range(max_steps):
+        last_step = step == max_steps - 1
+
+        # Validation set eval
+        if step % 250 == 0 or last_step:
+            model.eval()
+            val_loader.reset()
+            with torch.no_grad():
+                val_loss_accum = 0.0
+                for _ in range(val_loss_steps):
+                    x, y = val_loader.next_batch()
+                    x, y = x.to(device), y.to(device)
+                    with torch.autocast(
+                        device_type=device_type,
+                        dtype=torch.bfloat16,
+                        enabled=(device_type == "cuda"),
+                    ):
+                        _, loss = model(x, y)
+                    loss = loss / val_loss_steps
+                    val_loss_accum += loss
+            if ddp:
+                dist.all_reduce(val_loss_accum, op=dist.ReduceOp.AVG)
+            if master_process:
+                print(f"val loss: {val_loss_accum.item():.4f}")
+
+        # Actual training
+        model.train()
+
         t0 = time.perf_counter()
 
         # Forward/backward passes with gradient accumulation
