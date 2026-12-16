@@ -218,8 +218,7 @@ def main():
                         dtype=torch.bfloat16,
                         enabled=(device_type == "cuda"),
                     ):
-                        # TODO: Check if this works. If not, switch from model to raw_model
-                        logits, loss = model(tokens)
+                        logits, loss = raw_model(tokens)
                     pred_norm = hellaswag.get_most_likely_row(tokens, mask, logits)
                 num_total += 1
                 num_correct_norm += int(pred_norm == label)
