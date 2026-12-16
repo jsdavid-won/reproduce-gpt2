@@ -84,6 +84,28 @@ class GPT(nn.Module):
 
         return logits, loss
 
+    @torch.no_grad()
+    def generate(self, idxs, max_length, top_k, generator=None):
+        assert idxs.size(1) < max_length, "Input length must be less than max_length"
+        assert max_length <= self.config.context_length, (
+            "max_length must be less than or equal to model context length"
+        )
+
+        max_new_tokens = max_length - idxs.size(1)
+        for _ in range(max_new_tokens):
+            logits, _ = self(idxs)  # (B, T, vocab_size)
+            logits = logits[:, -1, :]  # (B, vocab_size)
+            # top-k sampling
+            v, _ = torch.topk(logits, top_k)  # (B, top_k)
+            cutoff = v[:, -1].unsqueeze(-1)  # (B, 1)
+            logits[logits < cutoff] = -float("inf")  # mask non-top-k logits
+            probs = F.softmax(logits, dim=-1)  # (B, vocab_size)
+            next_idxs = torch.multinomial(probs, 1, generator=generator)  # (B, 1)
+            # Append predictions to input
+            idxs = torch.cat((idxs, next_idxs), dim=1)  # new tensor, so no modification
+
+        return idxs
+
     @classmethod
     def from_pretrained(cls, model_type):
         """

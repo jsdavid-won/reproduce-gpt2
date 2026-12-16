@@ -4,12 +4,15 @@ import time
 from contextlib import nullcontext
 
 import numpy as np
+import tiktoken
 import torch
 import torch.distributed as dist
 from torch.distributed import destroy_process_group, init_process_group
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from model import GPT, GPTConfig
+
+# --- Training config ------------------------------------------------------------------
 
 total_batch_size = 524288  # Closest "nice" number to 0.5 M; 2 ** 19
 B, T = 64, 1024
@@ -18,7 +21,14 @@ max_lr = 6e-4
 min_factor = 0.1  # min_lr = max_lr * min_factor
 warmup_steps = 715  # 375e6 // 2 ** 19 = 715; 375e6 is number of warmup tokens in GPT-3
 max_steps = 19073  # 10e9 // 2 ** 19 = 19073; 10e9 is number of tokens we train on
+weight_decay = 0.1
+
+# --- Eval config ----------------------------------------------------------------------
+
 val_loss_steps = 20  # Number of steps to take when computing val loss while training
+num_return_sequences = 5  # Number of samples to generate periodically while training
+max_length = 32  # Max length of generated response
+top_k = 50  # For top-k sampling when generating response
 
 
 def main():
@@ -84,10 +94,17 @@ def main():
         model = DDP(model, device_ids=[ddp_local_rank])
 
     optimizer = raw_model.configure_optimizer(
-        lr=max_lr, weight_decay=0.01, device=device, verbose=master_process
+        lr=max_lr, weight_decay=weight_decay, device=device, verbose=master_process
     )
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, get_lr_factor)
+
+    # For sampling periodically while training
+    enc = tiktoken.get_encoding("gpt2")
+    tokens = enc.encode("hello, I'm a language model,")
+    tokens = torch.tensor(tokens, dtype=torch.long)  # (8,)
+    tokens = tokens.unsqueeze(dim=0).repeat(num_return_sequences, 1)  # (N, 8)
+    xgen = tokens.to(device)
 
     # --- Training ---------------------------------------------------------------------
 
@@ -130,6 +147,17 @@ def main():
                 dist.all_reduce(val_loss_accum, op=dist.ReduceOp.AVG)
             if master_process:
                 print(f"val loss: {val_loss_accum.item():.4f}")
+
+        # Sampling
+        if (step > 0 and step % 250 == 0) or last_step:
+            model.eval()
+            sample_rng = torch.Generator(device=device).manual_seed(42 + ddp_rank)
+            # Note that Karpathy's approach should work even if we compile, as long as
+            # we do raw_model(xgen) instead of model(xgen), and raw_model points to the
+            # uncompiled model.
+            responses = raw_model.generate(xgen, max_length, top_k, sample_rng)
+            for i, row in enumerate(responses.tolist()):
+                print(f"rank {ddp_rank} sample {i}: {enc.decode(row)}")
 
         # Actual training
         model.train()
@@ -174,32 +202,6 @@ def main():
 
     if ddp:
         destroy_process_group()
-
-    # NUM_RETURN_SEQUENCES = 5
-    # MAX_LENGTH = 30
-    # torch.manual_seed(42)
-    # # torch.cuda.manual_seed(42)
-    # torch.mps.manual_seed(42)
-    # print("Generating responses")
-    # while x.size(1) < MAX_LENGTH:
-    #     with torch.no_grad():
-    #         # Get logits for next token
-    #         logits = model(x)  # (B, T, vocab_size)
-    #         logits = logits[:, -1, :]  # (B, vocab_size)
-    #         # Top-k sampling
-    #         topk_logits, topk_indices = torch.topk(logits, 50)  # (B, 50)
-    #         probs = F.softmax(topk_logits, dim=-1)  # (B, 50)
-    #         # idxs contains the indices sampled from probs
-    #         idxs = torch.multinomial(probs, 1)  # (B, 1)
-    #         # Use idxs to index into the actual token indices
-    #         preds = torch.gather(topk_indices, -1, idxs)  # (B, 1)
-    #         # Add the predicted tokens to the input
-    #         x = torch.cat((x, preds), dim=1)
-
-    # for i in range(NUM_RETURN_SEQUENCES):
-    #     tokens = x[i, :MAX_LENGTH].tolist()
-    #     txt = enc.decode(tokens)
-    #     print(f"> {txt}")
 
 
 def get_lr_factor(step):
