@@ -9,8 +9,7 @@ wheels/
 # Virtual environments
 .venv
 
-# Data
-edu_fineweb10B/
-
 scratch.ipynb
 scratch.py
+edu_fineweb10B/
+logs/model_19072.pt
