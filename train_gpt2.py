@@ -11,13 +11,13 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from model import GPT, GPTConfig
 
-total_batch_size = 524288  # Closest "nice" number to 0.5 M
-B, T = 16, 1024
+total_batch_size = 524288  # Closest "nice" number to 0.5 M; 2 ** 19
+B, T = 64, 1024
 
 max_lr = 6e-4
 min_factor = 0.1  # min_lr = max_lr * min_factor
-warmup_steps = 10
-max_steps = 100
+warmup_steps = 715  # 375e6 // 2 ** 19 = 715; 375e6 is number of warmup tokens in GPT-3
+max_steps = 19073  # 10e9 // 2 ** 19 = 19073; 10e9 is number of tokens we train on
 
 
 def main():
@@ -69,11 +69,7 @@ def main():
     # --- Initialization ---------------------------------------------------------------
 
     train_loader = DataLoaderLite(
-        B=B,
-        T=T,
-        process_rank=ddp_rank,
-        num_processes=ddp_world_size,
-        verbose=master_process,
+        B=B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size, split="train"
     )
 
     model = GPT(GPTConfig(vocab_size=50304))
