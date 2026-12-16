@@ -19,6 +19,8 @@ from model import GPT, GPTConfig
 logging_level = logging.INFO
 logger = logging.getLogger(__name__)
 
+metrics = logging.getLogger("metrics")
+
 # --- Training config ------------------------------------------------------------------
 
 total_batch_size = 524288  # Closest "nice" number to 0.5 M; 2 ** 19
@@ -69,6 +71,15 @@ def main():
         level=logging_level if master_process else logging.WARNING,
         format="%(message)s",
     )
+
+    log_dir = "metrics_log"
+    os.makedirs(log_dir, exist_ok=True)
+    metrics.propagate = False
+    if master_process:
+        fh = logging.FileHandler(os.path.join(log_dir, "log.txt"), mode="w")
+        fh.setFormatter(logging.Formatter("%(message)s"))
+        metrics.addHandler(fh)
+    metrics.setLevel(logging.INFO)
 
     device_type = "cuda" if device.startswith("cuda") else device
     logger.info(f"Device (type): {device_type}")
@@ -156,7 +167,9 @@ def main():
                     val_loss_accum += loss
             if ddp:
                 dist.all_reduce(val_loss_accum, op=dist.ReduceOp.AVG)
-            logger.info(f"val loss: {val_loss_accum.item():.4f}")
+            val_loss = val_loss_accum.item()
+            logger.info(f"val loss: {val_loss:.4f}")
+            metrics.info(f"{step} val {val_loss:.4f}")
 
         # Generating responses
         if master_process and ((step > 0 and step % 250 == 0) or last_step):
@@ -204,6 +217,7 @@ def main():
             logger.info(
                 f"HellaSwag accuracy: {num_correct_norm}/{num_total}={acc_norm:.4f}"
             )
+            metrics.info(f"{step} hella {acc_norm:.4f}")
 
         model.train()
         t0 = time.perf_counter()
@@ -231,15 +245,16 @@ def main():
         dt_ms = dt_s * 1000
         tok_per_sec = (B * T * grad_accum_steps * ddp_world_size) / dt_s
 
-        # Logs
+        train_loss = loss_accum.item()
         logger.info(
             f"step: {step} | "
-            f"loss: {loss_accum.item():.6f} | "
+            f"loss: {train_loss:.6f} | "
             f"lr: {lr:.4e} | "
             f"norm: {norm:.4f} | "
             f"dt: {dt_ms:.2f} ms | "
             f"token throughput: {tok_per_sec:.2f} tok/sec"
         )
+        metrics.info(f"{step} train {train_loss:.6f}")
 
     # --- Cleanup ----------------------------------------------------------------------
 
