@@ -10,6 +10,7 @@ import torch.distributed as dist
 from torch.distributed import destroy_process_group, init_process_group
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+import hellaswag
 from model import GPT, GPTConfig
 
 # --- Training config ------------------------------------------------------------------
@@ -32,6 +33,7 @@ top_k = 50  # For top-k sampling when generating response
 
 
 def main():
+
     # --- Setup ------------------------------------------------------------------------
 
     ddp = "RANK" in os.environ
@@ -148,7 +150,7 @@ def main():
             if master_process:
                 print(f"val loss: {val_loss_accum.item():.4f}")
 
-        # Sampling
+        # Generating responses
         if (step > 0 and step % 250 == 0) or last_step:
             model.eval()
             sample_rng = torch.Generator(device=device).manual_seed(42 + ddp_rank)
@@ -159,9 +161,44 @@ def main():
             for i, row in enumerate(responses.tolist()):
                 print(f"rank {ddp_rank} sample {i}: {enc.decode(row)}")
 
-        # Actual training
-        model.train()
+        # Hellaswag eval
+        if step % 250 == 0 or last_step:
+            num_correct_norm = 0
+            num_total = 0
+            for i, example in enumerate(hellaswag.iterate_examples("val")):
+                # To prevent different processes from working on the same example
+                if i % ddp_world_size != ddp_rank:
+                    continue
+                _, tokens, mask, label = hellaswag.render_example(example)
+                tokens = tokens.to(device)
+                mask = mask.to(device)
+                with torch.no_grad():
+                    with torch.autocast(
+                        device_type=device_type,
+                        dtype=torch.bfloat16,
+                        enabled=(device_type == "cuda"),
+                    ):
+                        # TODO: Check if this works. If not, switch from model to raw_model
+                        logits, loss = model(tokens)
+                    pred_norm = hellaswag.get_most_likely_row(tokens, mask, logits)
+                num_total += 1
+                num_correct_norm += int(pred_norm == label)
+            if ddp:
+                num_total = torch.tensor(num_total, dtype=torch.long, device=device)
+                num_correct_norm = torch.tensor(
+                    num_correct_norm, dtype=torch.long, device=device
+                )
+                dist.all_reduce(num_total, op=dist.ReduceOp.SUM)
+                dist.all_reduce(num_correct_norm, op=dist.ReduceOp.SUM)
+                num_total = num_total.item()
+                num_correct_norm = num_correct_norm.item()
+            acc_norm = num_correct_norm / num_total
+            if master_process:
+                print(
+                    f"HellaSwag accuracy: {num_correct_norm}/{num_total}={acc_norm:.4f}"
+                )
 
+        model.train()
         t0 = time.perf_counter()
 
         # Forward/backward passes with gradient accumulation
