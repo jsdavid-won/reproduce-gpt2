@@ -1,3 +1,4 @@
+import logging
 import math
 import os
 import time
@@ -12,6 +13,11 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 import hellaswag
 from model import GPT, GPTConfig
+
+# --- Logging --------------------------------------------------------------------------
+
+logging_level = logging.INFO
+logger = logging.getLogger(__name__)
 
 # --- Training config ------------------------------------------------------------------
 
@@ -59,9 +65,13 @@ def main():
         else:
             device = "cpu"
 
+    logging.basicConfig(
+        level=logging_level if master_process else logging.WARNING,
+        format="%(message)s",
+    )
+
     device_type = "cuda" if device.startswith("cuda") else device
-    if master_process:
-        print(f"Device (type): {device_type}")
+    logger.info(f"Device (type): {device_type}")
 
     torch.manual_seed(1337)
     if torch.cuda.is_available():
@@ -75,9 +85,8 @@ def main():
         "total_batch_size must be divisible by B * T * ddp_world_size"
     )
     grad_accum_steps = total_batch_size // (B * T * ddp_world_size)
-    if master_process:
-        print(f"Desired batch size: {total_batch_size}")
-        print(f"Number of gradient accumulation steps: {grad_accum_steps}")
+    logger.info(f"Desired batch size: {total_batch_size}")
+    logger.info(f"Number of gradient accumulation steps: {grad_accum_steps}")
 
     # --- Initialization ---------------------------------------------------------------
 
@@ -147,11 +156,10 @@ def main():
                     val_loss_accum += loss
             if ddp:
                 dist.all_reduce(val_loss_accum, op=dist.ReduceOp.AVG)
-            if master_process:
-                print(f"val loss: {val_loss_accum.item():.4f}")
+            logger.info(f"val loss: {val_loss_accum.item():.4f}")
 
         # Generating responses
-        if (step > 0 and step % 250 == 0) or last_step:
+        if master_process and ((step > 0 and step % 250 == 0) or last_step):
             model.eval()
             sample_rng = torch.Generator(device=device).manual_seed(42 + ddp_rank)
             # Note that Karpathy's approach should work even if we compile, as long as
@@ -159,7 +167,7 @@ def main():
             # uncompiled model.
             responses = raw_model.generate(xgen, max_length, top_k, sample_rng)
             for i, row in enumerate(responses.tolist()):
-                print(f"rank {ddp_rank} sample {i}: {enc.decode(row)}")
+                logger.info(f"sample {i}: {enc.decode(row)}")
 
         # Hellaswag eval
         if step % 250 == 0 or last_step:
@@ -193,10 +201,9 @@ def main():
                 num_total = num_total.item()
                 num_correct_norm = num_correct_norm.item()
             acc_norm = num_correct_norm / num_total
-            if master_process:
-                print(
-                    f"HellaSwag accuracy: {num_correct_norm}/{num_total}={acc_norm:.4f}"
-                )
+            logger.info(
+                f"HellaSwag accuracy: {num_correct_norm}/{num_total}={acc_norm:.4f}"
+            )
 
         model.train()
         t0 = time.perf_counter()
@@ -225,15 +232,14 @@ def main():
         tok_per_sec = (B * T * grad_accum_steps * ddp_world_size) / dt_s
 
         # Logs
-        if master_process:
-            print(
-                f"step: {step} | "
-                f"loss: {loss_accum.item():.6f} | "
-                f"lr: {lr:.4e} | "
-                f"norm: {norm:.4f} | "
-                f"dt: {dt_ms:.2f} ms | "
-                f"token throughput: {tok_per_sec:.2f} tok/sec"
-            )
+        logger.info(
+            f"step: {step} | "
+            f"loss: {loss_accum.item():.6f} | "
+            f"lr: {lr:.4e} | "
+            f"norm: {norm:.4f} | "
+            f"dt: {dt_ms:.2f} ms | "
+            f"token throughput: {tok_per_sec:.2f} tok/sec"
+        )
 
     # --- Cleanup ----------------------------------------------------------------------
 
