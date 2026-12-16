@@ -42,6 +42,7 @@ DATA_CACHE_DIR = os.path.join(os.path.dirname(__file__), "hellaswag")
 def download_file(url: str, fname: str, chunk_size=1024):
     """Helper function to download a file from a given url"""
     resp = requests.get(url, stream=True)
+    resp.raise_for_status()  # fail loudly instead of saving an error page as data
     total = int(resp.headers.get("content-length", 0))
     with (
         open(fname, "wb") as file,
@@ -58,23 +59,39 @@ def download_file(url: str, fname: str, chunk_size=1024):
             bar.update(size)
 
 
+# The original GitHub repo (rowanz/hellaswag) was taken down, so we pull the
+# Parquet copy from Hugging Face and convert it to the original jsonl format.
+_HF_BASE = "https://huggingface.co/datasets/Rowan/hellaswag/resolve/main/data"
 hellaswags = {
-    "train": "https://raw.githubusercontent.com/rowanz/hellaswag/master/data/hellaswag_train.jsonl",
-    "val": "https://raw.githubusercontent.com/rowanz/hellaswag/master/data/hellaswag_val.jsonl",
-    "test": "https://raw.githubusercontent.com/rowanz/hellaswag/master/data/hellaswag_test.jsonl",
+    "train": f"{_HF_BASE}/train-00000-of-00001.parquet",
+    "val": f"{_HF_BASE}/validation-00000-of-00001.parquet",
+    "test": f"{_HF_BASE}/test-00000-of-00001.parquet",
 }
 
 enc = tiktoken.get_encoding("gpt2")
 
 
 def download(split):
-    """Downloads HellaSwag DATA_CACHE_DIR"""
+    """Downloads HellaSwag to DATA_CACHE_DIR as jsonl"""
+    import pyarrow.parquet as pq
+
     os.makedirs(DATA_CACHE_DIR, exist_ok=True)
     data_url = hellaswags[split]
     data_filename = os.path.join(DATA_CACHE_DIR, f"hellaswag_{split}.jsonl")
-    if not os.path.exists(data_filename):
-        print(f"Downloading {data_url} to {data_filename}...")
-        download_file(data_url, data_filename)
+    if os.path.exists(data_filename):
+        return
+    parquet_filename = data_filename + ".parquet"
+    print(f"Downloading {data_url} to {parquet_filename}...")
+    download_file(data_url, parquet_filename)
+    rows = pq.read_table(parquet_filename).to_pylist()
+    tmp_filename = data_filename + ".tmp"
+    with open(tmp_filename, "w", encoding="utf-8") as f:
+        for row in rows:
+            # HF stores label as a string ("" for the unlabeled test split)
+            row["label"] = int(row["label"]) if row["label"] != "" else None
+            f.write(json.dumps(row) + "\n")
+    os.replace(tmp_filename, data_filename)  # only appears once complete
+    os.remove(parquet_filename)
 
 
 def render_example(example):
